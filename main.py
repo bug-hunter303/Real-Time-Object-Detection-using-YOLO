@@ -13,7 +13,7 @@ def main():
 
     camera = Camera()
     detector = ObjectDetector()
-    voice = VoiceAssistant(cooldown=1)
+    voice = VoiceAssistant(cooldown=1.2)
 
 
     print("\nCamera started!")
