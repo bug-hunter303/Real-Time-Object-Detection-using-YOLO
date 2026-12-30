@@ -6,7 +6,6 @@ import numpy as np
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-
 from ultralytics import YOLO
 from transformers import AutoImageProcessor, ZoeDepthForDepthEstimation
 
@@ -17,43 +16,35 @@ from modules.voice import VoiceAssistant
 # SETTINGS
 # ============================================================
 
-YOLO_MODEL = "yolov8n.pt"
-TRACKER_PATH = "bytetrack_blindassistant.yaml"
-DEPTH_MODEL = "Intel/zoedepth-nyu-kitti"
+YOLO_MODEL_PATH = "yolov8n.pt"
+DEPTH_MODEL_NAME = "Intel/zoedepth-nyu-kitti"
+TRACKER_CONFIG = "bytetrack_blindassistant.yaml"
 
-CONFIDENCE = 0.10
-IMAGE_SIZE = 640
+CAMERA_INDEX = 0
+FRAME_WIDTH = 640
+FRAME_HEIGHT = 480
+
+YOLO_CONFIDENCE = 0.10
+YOLO_IMAGE_SIZE = 640
 
 MAX_MISSING_FRAMES = 12
 
-# Person-only false-positive filter
+# Person filtering
 MIN_PERSON_HEIGHT = 70
-MIN_PERSON_HEIGHT_WIDTH_RATIO = 1.0
+MIN_PERSON_HEIGHT_WIDTH_RATIO = 1.35
 
-# Depth settings
+# Depth estimation
 DEPTH_EVERY_N_FRAMES = 3
 DEPTH_SMOOTHING_ALPHA = 0.25
 
-# Ignore depth measurements that are too old
-MAX_DEPTH_AGE = 1.5
-
-# ============================================================
-# DEVICE
-# ============================================================
-
+# Device
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
-if DEVICE == "cuda":
-    torch.backends.cudnn.benchmark = True
+USE_HALF = DEVICE == "cuda"
 
 
 # ============================================================
-# COLORS (BGR FORMAT)
+# VISUAL SETTINGS
 # ============================================================
-
-WHITE = (255, 255, 255)
-BLACK = (20, 20, 20)
-CYAN = (255, 220, 50)
 
 CLASS_COLORS = {
     "person": (255, 180, 50),
@@ -62,85 +53,35 @@ CLASS_COLORS = {
     "book": (200, 100, 255),
 }
 
+DEFAULT_COLOR = (255, 220, 50)
+
 
 # ============================================================
-# POSITION
+# HELPER FUNCTIONS
 # ============================================================
 
-def get_position(center_x, frame_width):
+def get_position(x1, x2, frame_width):
+    center_x = (x1 + x2) / 2
+    relative_position = center_x / frame_width
 
-    third = frame_width / 3
-
-    if center_x < third:
+    if relative_position < 0.33:
         return "LEFT"
+    elif relative_position > 0.66:
+        return "RIGHT"
 
-    elif center_x < third * 2:
-        return "MIDDLE"
-
-    return "RIGHT"
+    return "MIDDLE"
 
 
 def get_voice_position(position):
+    if position == "LEFT":
+        return "left"
+    elif position == "RIGHT":
+        return "right"
 
-    position_map = {
-        "LEFT": "left",
-        "MIDDLE": "center",
-        "RIGHT": "right"
-    }
+    return "center"
 
-    return position_map[position]
-
-
-# ============================================================
-# LABEL DRAWING
-# ============================================================
-
-def draw_label(frame, x, y, text, color):
-
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    scale = 0.48
-    thickness = 1
-
-    (text_width, text_height), baseline = cv2.getTextSize(
-        text, font, scale, thickness
-    )
-
-    y = max(y, text_height + 12)
-
-    cv2.rectangle(
-        frame,
-        (x, y - text_height - 10),
-        (x + text_width + 12, y + baseline - 4),
-        BLACK,
-        -1
-    )
-
-    cv2.rectangle(
-        frame,
-        (x, y - text_height - 10),
-        (x + 4, y + baseline - 4),
-        color,
-        -1
-    )
-
-    cv2.putText(
-        frame,
-        text,
-        (x + 8, y - 4),
-        font,
-        scale,
-        WHITE,
-        thickness,
-        cv2.LINE_AA
-    )
-
-
-# ============================================================
-# PERSON FILTER
-# ============================================================
 
 def is_valid_person(x1, y1, x2, y2):
-
     width = x2 - x1
     height = y2 - y1
 
@@ -153,108 +94,138 @@ def is_valid_person(x1, y1, x2, y2):
     return True
 
 
-# ============================================================
-# DEPTH ESTIMATION
-# ============================================================
+def get_object_distance(depth_map, box):
+    if depth_map is None:
+        return None
 
-def estimate_depth(frame, processor, depth_model):
-
-    height, width = frame.shape[:2]
-
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-    inputs = processor(
-        images=rgb,
-        return_tensors="pt"
-    ).to(DEVICE)
-
-    with torch.inference_mode():
-
-        if DEVICE == "cuda":
-
-            with torch.autocast(
-                device_type="cuda",
-                dtype=torch.float16
-            ):
-                outputs = depth_model(**inputs)
-
-        else:
-            outputs = depth_model(**inputs)
-
-    prediction = processor.post_process_depth_estimation(
-        outputs,
-        source_sizes=[(height, width)]
-    )
-
-    depth_map = prediction[0]["predicted_depth"]
-
-    return depth_map.squeeze().float().cpu().numpy()
-
-
-# ============================================================
-# OBJECT DISTANCE
-# ============================================================
-
-def get_object_depth(depth_map, box):
-
-    x1, y1, x2, y2 = map(int, box)
+    x1, y1, x2, y2 = box
 
     height, width = depth_map.shape
 
-    x1 = max(0, min(x1, width - 1))
-    x2 = max(0, min(x2, width))
-
-    y1 = max(0, min(y1, height - 1))
-    y2 = max(0, min(y2, height))
+    x1 = max(0, min(int(x1), width - 1))
+    x2 = max(0, min(int(x2), width))
+    y1 = max(0, min(int(y1), height - 1))
+    y2 = max(0, min(int(y2), height))
 
     if x2 <= x1 or y2 <= y1:
         return None
 
+    # Use the central 60% of the bounding box.
     box_width = x2 - x1
     box_height = y2 - y1
 
-    # Central 60% of bounding box
-    cx1 = int(x1 + box_width * 0.20)
-    cx2 = int(x2 - box_width * 0.20)
+    crop_x1 = int(x1 + box_width * 0.20)
+    crop_x2 = int(x2 - box_width * 0.20)
+    crop_y1 = int(y1 + box_height * 0.20)
+    crop_y2 = int(y2 - box_height * 0.20)
 
-    cy1 = int(y1 + box_height * 0.20)
-    cy2 = int(y2 - box_height * 0.20)
+    depth_region = depth_map[crop_y1:crop_y2, crop_x1:crop_x2]
 
-    roi = depth_map[cy1:cy2, cx1:cx2]
-
-    if roi.size == 0:
+    if depth_region.size == 0:
         return None
 
-    valid_values = roi[
-        np.isfinite(roi) & (roi > 0)
+    valid_values = depth_region[
+        np.isfinite(depth_region) & (depth_region > 0)
     ]
 
-    if valid_values.size == 0:
+    if len(valid_values) == 0:
         return None
 
     return float(np.median(valid_values))
 
 
-# ============================================================
-# DISTANCE SMOOTHING
-# ============================================================
+def smooth_distance(previous, current):
+    if current is None:
+        return previous
 
-def smooth_distance(object_id, current_distance, smoothed_distances):
+    if previous is None:
+        return current
 
-    if object_id not in smoothed_distances:
+    alpha = DEPTH_SMOOTHING_ALPHA
 
-        smoothed_distances[object_id] = current_distance
+    return (alpha * current) + ((1 - alpha) * previous)
 
-    else:
 
-        previous = smoothed_distances[object_id]
+def estimate_depth(frame, processor, depth_model):
+    """
+    Runs ZoeDepth inference on a frame.
+    Returns a depth map matching the original frame dimensions.
+    """
 
-        smoothed_distances[object_id] = (
-            DEPTH_SMOOTHING_ALPHA * current_distance
-            + (1 - DEPTH_SMOOTHING_ALPHA) * previous
-        )
+    height, width = frame.shape[:2]
 
-    return smoothed_distances[object_id]
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+    inputs = processor(
+        images=rgb_frame,
+        return_tensors="pt"
+    )
+
+    inputs = {
+        key: value.to(DEVICE)
+        for key, value in inputs.items()
+    }
+
+    with torch.inference_mode():
+        if USE_HALF:
+            with torch.autocast(
+                device_type="cuda",
+                dtype=torch.float16
+            ):
+                outputs = depth_model(**inputs)
+        else:
+            outputs = depth_model(**inputs)
+
+    predicted_depth = processor.post_process_depth_estimation(
+        outputs,
+        target_sizes=[(height, width)]
+    )[0]["predicted_depth"]
+
+    depth_map = predicted_depth.squeeze().float().cpu().numpy()
+
+    return depth_map
+
+
+def draw_label(frame, text, x, y, color):
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.48
+    thickness = 1
+
+    (text_width, text_height), baseline = cv2.getTextSize(
+        text,
+        font,
+        font_scale,
+        thickness
+    )
+
+    label_y = max(y - 8, text_height + 10)
+
+    cv2.rectangle(
+        frame,
+        (x, label_y - text_height - 7),
+        (x + text_width + 10, label_y + baseline),
+        (20, 20, 20),
+        -1
+    )
+
+    cv2.rectangle(
+        frame,
+        (x, label_y - text_height - 7),
+        (x + 4, label_y + baseline),
+        color,
+        -1
+    )
+
+    cv2.putText(
+        frame,
+        text,
+        (x + 8, label_y - 2),
+        font,
+        font_scale,
+        (255, 255, 255),
+        thickness,
+        cv2.LINE_AA
+    )
 
 
 # ============================================================
@@ -264,138 +235,135 @@ def smooth_distance(object_id, current_distance, smoothed_distances):
 def main():
 
     print("=" * 60)
-    print("BLIND ASSISTANT - YOLO + TRACKING + VOICE + ZOEDEPTH")
+    print("BLIND ASSISTANT - YOLO + VOICE + ZOEDEPTH")
     print("=" * 60)
 
     print("Device:", DEVICE)
 
     if DEVICE == "cuda":
         print("GPU:", torch.cuda.get_device_name(0))
+        torch.backends.cudnn.benchmark = True
 
     # --------------------------------------------------------
-    # LOAD YOLO
+    # Load YOLO
     # --------------------------------------------------------
 
-    print("\nLoading YOLO...")
+    print("\nLoading YOLO model...")
 
-    model = YOLO(YOLO_MODEL)
+    yolo_model = YOLO(YOLO_MODEL_PATH)
 
-    print("YOLO loaded!")
+    print("YOLO loaded.")
 
     # --------------------------------------------------------
-    # LOAD ZOEDEPTH
+    # Load ZoeDepth
     # --------------------------------------------------------
 
-    print("\nLoading ZoeDepth...")
+    print("\nLoading ZoeDepth model...")
 
-    processor = AutoImageProcessor.from_pretrained(DEPTH_MODEL)
+    depth_processor = AutoImageProcessor.from_pretrained(
+        DEPTH_MODEL_NAME
+    )
 
     depth_model = ZoeDepthForDepthEstimation.from_pretrained(
-        DEPTH_MODEL
-    ).to(DEVICE)
+        DEPTH_MODEL_NAME
+    )
 
+    depth_model.to(DEVICE)
     depth_model.eval()
 
-    print("ZoeDepth loaded!")
+    print("ZoeDepth loaded.")
 
     # --------------------------------------------------------
-    # CAMERA
+    # Open camera
     # --------------------------------------------------------
 
-    camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+    print("\nOpening webcam...")
+
+    camera = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
 
     if not camera.isOpened():
         camera.release()
-        camera = cv2.VideoCapture(0)
+        camera = cv2.VideoCapture(CAMERA_INDEX)
 
     if not camera.isOpened():
         raise RuntimeError("Unable to access webcam.")
 
-    camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-    camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    camera.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
+    camera.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+
+    print("Camera opened.")
 
     # --------------------------------------------------------
-    # VOICE ASSISTANT
+    # Voice assistant
     # --------------------------------------------------------
 
     voice = VoiceAssistant(cooldown=1.2)
 
+    # Match voice tracker expiry to visible-object expiry.
     voice.missing_frame_limit = MAX_MISSING_FRAMES + 1
 
     # --------------------------------------------------------
-    # DEPTH WORKER
+    # Background depth worker
     # --------------------------------------------------------
 
     depth_executor = ThreadPoolExecutor(max_workers=1)
 
     depth_future = None
-    depth_map = None
+    latest_depth_map = None
 
-    depth_version = 0
-    depth_timestamp = 0
-
-    next_depth_frame = 1
+    # Store smoothed distances by visible object ID.
+    smoothed_distances = {}
 
     # --------------------------------------------------------
-    # OBJECT TRACKING
+    # Object tracking state
     # --------------------------------------------------------
 
     active_objects = {}
-
-    smoothed_distances = {}
-    object_depth_versions = {}
-
     next_object_id = 1
+
     frame_count = 0
+    fps_history = deque(maxlen=30)
 
-    fps_times = deque(maxlen=30)
-
-    print("\nVisible-object tracking started.")
-    print("Voice assistant connected.")
-    print("Person filtering enabled.")
-    print("Asynchronous ZoeDepth enabled.")
-    print("Press Q to exit.\n")
+    print("\nStarting detection...")
+    print("Press Q to quit.\n")
 
     try:
 
         while True:
 
+            loop_start = time.time()
+
             success, frame = camera.read()
 
             if not success:
+                print("Camera frame could not be read.")
                 break
 
             frame_count += 1
 
             frame_height, frame_width = frame.shape[:2]
 
-            # ====================================================
-            # CHECK FOR COMPLETED DEPTH INFERENCE
-            # ====================================================
+            # ------------------------------------------------
+            # 1. Check background depth inference
+            # ------------------------------------------------
 
             if depth_future is not None and depth_future.done():
 
                 try:
-
-                    depth_map = depth_future.result()
-
-                    depth_version += 1
-                    depth_timestamp = time.time()
+                    latest_depth_map = depth_future.result()
 
                 except Exception as error:
-
                     print("Depth estimation error:", error)
 
                 depth_future = None
 
-            # ====================================================
-            # SUBMIT DEPTH INFERENCE WITHOUT BLOCKING CAMERA
-            # ====================================================
+            # ------------------------------------------------
+            # 2. Submit depth estimation asynchronously
+            # ------------------------------------------------
 
             if (
-                depth_future is None
-                and frame_count >= next_depth_frame
+                frame_count % DEPTH_EVERY_N_FRAMES == 0
+                and depth_future is None
             ):
 
                 depth_frame = frame.copy()
@@ -403,293 +371,258 @@ def main():
                 depth_future = depth_executor.submit(
                     estimate_depth,
                     depth_frame,
-                    processor,
+                    depth_processor,
                     depth_model
                 )
 
-                next_depth_frame = (
-                    frame_count + DEPTH_EVERY_N_FRAMES
-                )
+            # ------------------------------------------------
+            # 3. YOLO tracking
+            # ------------------------------------------------
 
-            # ====================================================
-            # YOLO DETECTION AND TRACKING
-            # ====================================================
-
-            results = model.track(
+            results = yolo_model.track(
                 frame,
-                conf=CONFIDENCE,
+                conf=YOLO_CONFIDENCE,
+                imgsz=YOLO_IMAGE_SIZE,
+                device=DEVICE,
+                half=USE_HALF,
                 persist=True,
-                tracker=TRACKER_PATH,
-                imgsz=IMAGE_SIZE,
-                device=0 if DEVICE == "cuda" else "cpu",
-                half=(DEVICE == "cuda"),
+                tracker=TRACKER_CONFIG,
                 verbose=False
             )
 
-            display = frame.copy()
-
             voice_detections = []
+            currently_visible = set()
 
-            current_time = time.time()
+            result = results[0]
 
-            depth_age = (
-                current_time - depth_timestamp
-                if depth_timestamp > 0
-                else None
-            )
+            if result.boxes is not None and result.boxes.id is not None:
 
-            depth_is_fresh = (
-                depth_map is not None
-                and depth_age <= MAX_DEPTH_AGE
-            )
+                boxes = result.boxes.xyxy.cpu().numpy()
+                class_ids = result.boxes.cls.cpu().numpy().astype(int)
+                tracker_ids = result.boxes.id.cpu().numpy().astype(int)
+                confidences = result.boxes.conf.cpu().numpy()
 
-            # ====================================================
-            # PROCESS DETECTIONS
-            # ====================================================
+                for box, class_id, tracker_id, confidence in zip(
+                    boxes,
+                    class_ids,
+                    tracker_ids,
+                    confidences
+                ):
 
-            if results and results[0].boxes is not None:
+                    x1, y1, x2, y2 = map(int, box)
 
-                for box in results[0].boxes:
-
-                    if box.id is None:
-                        continue
-
-                    tracker_id = int(box.id[0].item())
-                    class_id = int(box.cls[0].item())
-
-                    object_name = model.names[class_id]
-                    confidence = float(box.conf[0].item())
-
-                    x1, y1, x2, y2 = map(
-                        int,
-                        box.xyxy[0].cpu().numpy()
-                    )
-
+                    # Keep coordinates inside the frame.
                     x1 = max(0, min(x1, frame_width - 1))
-                    y1 = max(0, min(y1, frame_height - 1))
                     x2 = max(0, min(x2, frame_width - 1))
+                    y1 = max(0, min(y1, frame_height - 1))
                     y2 = max(0, min(y2, frame_height - 1))
 
                     if x2 <= x1 or y2 <= y1:
                         continue
 
-                    # ------------------------------------------------
-                    # PERSON FILTER
-                    # ------------------------------------------------
+                    object_name = yolo_model.names[class_id]
 
+                    # Filter false person detections.
                     if object_name == "person":
-
                         if not is_valid_person(x1, y1, x2, y2):
                             continue
 
-                    tracker_key = (class_id, tracker_id)
+                    # ----------------------------------------
+                    # Visible object ID assignment
+                    # ----------------------------------------
 
-                    # ------------------------------------------------
-                    # VISIBLE OBJECT ID
-                    # ------------------------------------------------
+                    tracking_key = (class_id, tracker_id)
 
-                    if tracker_key not in active_objects:
+                    if tracking_key not in active_objects:
 
-                        object_id = next_object_id
-                        next_object_id += 1
-
-                        active_objects[tracker_key] = {
-                            "object_id": object_id,
-                            "last_seen": frame_count
+                        active_objects[tracking_key] = {
+                            "object_id": next_object_id,
+                            "last_seen": frame_count,
                         }
 
-                        print(
-                            f"NEW OBJECT: {object_name} "
-                            f"| VISIBLE ID: {object_id}"
+                        next_object_id += 1
+
+                    object_data = active_objects[tracking_key]
+
+                    object_id = object_data["object_id"]
+                    object_data["last_seen"] = frame_count
+
+                    currently_visible.add(tracking_key)
+
+                    # ----------------------------------------
+                    # Position
+                    # ----------------------------------------
+
+                    position = get_position(
+                        x1,
+                        x2,
+                        frame_width
+                    )
+
+                    # ----------------------------------------
+                    # Distance estimation
+                    # ----------------------------------------
+
+                    distance = None
+
+                    if latest_depth_map is not None:
+
+                        distance = get_object_distance(
+                            latest_depth_map,
+                            (x1, y1, x2, y2)
+                        )
+
+                        if distance is not None:
+
+                            previous_distance = smoothed_distances.get(
+                                object_id
+                            )
+
+                            smoothed_distances[object_id] = smooth_distance(
+                                previous_distance,
+                                distance
+                            )
+
+                    displayed_distance = smoothed_distances.get(object_id)
+
+                    # ----------------------------------------
+                    # Bounding box and label
+                    # ----------------------------------------
+
+                    color = CLASS_COLORS.get(
+                        object_name,
+                        DEFAULT_COLOR
+                    )
+
+                    cv2.rectangle(
+                        frame,
+                        (x1, y1),
+                        (x2, y2),
+                        color,
+                        2
+                    )
+
+                    if displayed_distance is not None:
+
+                        label = (
+                            f"{object_name.upper()} "
+                            f"ID:{object_id} "
+                            f"{position} "
+                            f"~{displayed_distance:.1f}m"
                         )
 
                     else:
 
-                        object_id = active_objects[tracker_key]["object_id"]
+                        label = (
+                            f"{object_name.upper()} "
+                            f"ID:{object_id} "
+                            f"{position} "
+                            "DIST: --"
+                        )
 
-                        active_objects[tracker_key]["last_seen"] = frame_count
-
-                    # ------------------------------------------------
-                    # POSITION
-                    # ------------------------------------------------
-
-                    center_x = (x1 + x2) // 2
-
-                    position = get_position(
-                        center_x,
-                        frame_width
+                    draw_label(
+                        frame,
+                        label,
+                        x1,
+                        y1,
+                        color
                     )
 
-                    # ------------------------------------------------
-                    # VOICE ASSISTANT
-                    # ------------------------------------------------
+                    # ----------------------------------------
+                    # Voice data
+                    # ----------------------------------------
 
                     voice_detections.append({
                         "name": object_name,
                         "tracking_id": object_id,
                         "position": get_voice_position(position),
-                        "confidence": confidence
                     })
 
-                    # ------------------------------------------------
-                    # DISTANCE ESTIMATION
-                    # ------------------------------------------------
-
-                    distance_label = ""
-
-                    if depth_is_fresh:
-
-                        # Only process each newly generated depth map once
-                        if object_depth_versions.get(object_id) != depth_version:
-
-                            distance = get_object_depth(
-                                depth_map,
-                                (x1, y1, x2, y2)
-                            )
-
-                            if distance is not None:
-
-                                smoothed_distance = smooth_distance(
-                                    object_id,
-                                    distance,
-                                    smoothed_distances
-                                )
-
-                            object_depth_versions[object_id] = depth_version
-
-                        if object_id in smoothed_distances:
-
-                            distance_label = (
-                                f"  ~{smoothed_distances[object_id]:.2f}m"
-                            )
-
-                    # ------------------------------------------------
-                    # DRAW OBJECT
-                    # ------------------------------------------------
-
-                    box_color = CLASS_COLORS.get(
-                        object_name,
-                        CYAN
-                    )
-
-                    cv2.rectangle(
-                        display,
-                        (x1, y1),
-                        (x2, y2),
-                        box_color,
-                        2,
-                        cv2.LINE_AA
-                    )
-
-                    label = (
-                        f"{object_name.upper()}  "
-                        f"ID:{object_id}  "
-                        f"{position}"
-                        f"{distance_label}"
-                    )
-
-                    draw_label(
-                        display,
-                        x1,
-                        y1 - 5,
-                        label,
-                        box_color
-                    )
-
-            # ====================================================
-            # VOICE ANNOUNCEMENTS
-            # ====================================================
+            # ------------------------------------------------
+            # 4. Voice announcements
+            # ------------------------------------------------
 
             voice.announce(voice_detections)
 
-            # ====================================================
-            # EXPIRE MISSING OBJECTS
-            # ====================================================
+            # ------------------------------------------------
+            # 5. Expire lost objects
+            # ------------------------------------------------
 
-            expired_objects = []
+            expired_keys = []
 
-            for tracker_key, data in list(active_objects.items()):
+            for tracking_key, object_data in active_objects.items():
 
-                missing_frames = frame_count - data["last_seen"]
+                missing_frames = (
+                    frame_count - object_data["last_seen"]
+                )
 
                 if missing_frames > MAX_MISSING_FRAMES:
+                    expired_keys.append(tracking_key)
 
-                    object_id = data["object_id"]
+            for tracking_key in expired_keys:
 
-                    expired_objects.append(tracker_key)
+                object_id = active_objects[tracking_key]["object_id"]
 
-                    smoothed_distances.pop(object_id, None)
-                    object_depth_versions.pop(object_id, None)
+                del active_objects[tracking_key]
 
-                    print(f"OBJECT EXPIRED: ID {object_id}")
+                smoothed_distances.pop(object_id, None)
 
-            for tracker_key in expired_objects:
-                del active_objects[tracker_key]
+            # ------------------------------------------------
+            # 6. FPS calculation
+            # ------------------------------------------------
 
-            # ====================================================
-            # FPS CALCULATION
-            # ====================================================
+            elapsed = time.time() - loop_start
 
-            fps_times.append(current_time)
+            if elapsed > 0:
+                fps_history.append(1.0 / elapsed)
 
-            fps = 0.0
+            fps = (
+                sum(fps_history) / len(fps_history)
+                if fps_history else 0
+            )
 
-            if len(fps_times) >= 2:
-
-                elapsed = fps_times[-1] - fps_times[0]
-
-                if elapsed > 0:
-                    fps = (len(fps_times) - 1) / elapsed
-
-            # ====================================================
-            # INFORMATION PANEL
-            # ====================================================
+            # ------------------------------------------------
+            # 7. Information panel
+            # ------------------------------------------------
 
             cv2.rectangle(
-                display,
+                frame,
                 (10, 10),
-                (300, 78),
-                BLACK,
+                (250, 72),
+                (20, 20, 20),
                 -1
             )
 
             cv2.putText(
-                display,
-                "BLIND ASSISTANT",
-                (22, 31),
+                frame,
+                f"FPS: {fps:.1f}",
+                (22, 34),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.55,
-                CYAN,
-                2,
-                cv2.LINE_AA
-            )
-
-            cv2.putText(
-                display,
-                f"ACTIVE OBJECTS: {len(active_objects)}",
-                (22, 50),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.38,
-                WHITE,
+                (255, 255, 255),
                 1,
                 cv2.LINE_AA
             )
 
             cv2.putText(
-                display,
-                f"FPS: {fps:.1f}",
-                (22, 68),
+                frame,
+                f"Objects: {len(currently_visible)}",
+                (22, 59),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.38,
-                WHITE,
+                0.55,
+                (255, 255, 255),
                 1,
                 cv2.LINE_AA
             )
 
             cv2.imshow(
-                "BlindAssistant - Tracking + Voice + Distance",
-                display
+                "Blind Assistant - Object Detection",
+                frame
             )
+
+            # ------------------------------------------------
+            # 8. Quit
+            # ------------------------------------------------
 
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
@@ -701,7 +634,6 @@ def main():
         camera.release()
         cv2.destroyAllWindows()
 
-        # Allow the background depth task to finish before cleanup.
         depth_executor.shutdown(
             wait=True,
             cancel_futures=True
@@ -709,7 +641,7 @@ def main():
 
         voice.stop()
 
-        print("Blind Assistant stopped.")
+        print("Application stopped.")
 
 
 # ============================================================
