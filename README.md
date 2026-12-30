@@ -214,3 +214,27 @@ Position Identification   ZoeDepth
 6. The voice assistant announces relevant objects and their positions.
 
 ## Limitations
+
+- Distance estimates are model-based approximations and may vary with lighting, camera quality, and scene conditions.
+- Object detection can fail when objects are small, partially hidden, or visually similar to their surroundings.
+- The current implementation uses a laptop webcam and is not yet optimized for smartphone deployment.
+- The current system does not provide fully reliable collision detection or autonomous navigation.
+
+## Future Scope
+
+The project aims to evolve into a more complete assistive navigation system.
+
+Potential future developments include:
+
+- Smartphone camera integration.
+- Real-time obstacle and collision awareness.
+- Improved distance and spatial estimation.
+- Intelligent voice-guided navigation.
+- More efficient inference for mobile devices.
+- Integration with wearable assistive technology.
+
+## Disclaimer
+
+Blind Assistant is an experimental assistive technology prototype developed for educational and research purposes.
+
+It is not a certified mobility aid and should not replace a white cane, guide dog, orientation and mobility training, or other established safety measures. Distance estimates and voice announcements may be inaccurate or delayed.
